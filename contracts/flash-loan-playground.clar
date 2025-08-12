@@ -12,6 +12,11 @@
 (define-data-var flash-loan-fee uint u50)
 (define-data-var total-fees-collected uint u0)
 (define-data-var total-loans-executed uint u0)
+(define-data-var base-fee uint u25)
+(define-data-var max-fee uint u200)
+(define-data-var utilization-threshold uint u8000)
+(define-data-var dynamic-fee-enabled bool true)
+(define-data-var total-deposits uint u0)
 
 (define-map active-loans
     principal
@@ -43,8 +48,40 @@
     }
 )
 
+(define-private (calculate-utilization-rate)
+    (if (> (var-get total-deposits) u0)
+        (/ (* (- (var-get total-deposits) (var-get contract-balance)) u10000)
+            (var-get total-deposits)
+        )
+        u0
+    )
+)
+
+(define-private (calculate-dynamic-fee)
+    (if (var-get dynamic-fee-enabled)
+        (let (
+                (utilization (calculate-utilization-rate))
+                (base (var-get base-fee))
+                (max-rate (var-get max-fee))
+                (threshold (var-get utilization-threshold))
+            )
+            (if (<= utilization threshold)
+                base
+                (let (
+                        (excess-utilization (- utilization threshold))
+                        (max-excess (- u10000 threshold))
+                        (fee-multiplier (/ (* excess-utilization (- max-rate base)) max-excess))
+                    )
+                    (+ base fee-multiplier)
+                )
+            )
+        )
+        (var-get flash-loan-fee)
+    )
+)
+
 (define-private (calculate-fee (amount uint))
-    (/ (* amount (var-get flash-loan-fee)) u10000)
+    (/ (* amount (calculate-dynamic-fee)) u10000)
 )
 
 (define-private (update-user-stats
@@ -135,6 +172,7 @@
         (asserts! (> amount u0) ERR_INVALID_AMOUNT)
         (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
         (var-set contract-balance (+ (var-get contract-balance) amount))
+        (var-set total-deposits (+ (var-get total-deposits) amount))
         (ok amount)
     )
 )
@@ -146,6 +184,7 @@
         (asserts! (<= amount (var-get contract-balance)) ERR_INSUFFICIENT_BALANCE)
         (try! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)))
         (var-set contract-balance (- (var-get contract-balance) amount))
+        (var-set total-deposits (- (var-get total-deposits) amount))
         (ok amount)
     )
 )
@@ -156,6 +195,31 @@
         (asserts! (<= new-fee u1000) ERR_INVALID_AMOUNT)
         (var-set flash-loan-fee new-fee)
         (ok new-fee)
+    )
+)
+
+(define-public (configure-dynamic-fees
+        (base-fee-rate uint)
+        (max-fee-rate uint)
+        (threshold uint)
+        (enabled bool)
+    )
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (<= base-fee-rate u1000) ERR_INVALID_AMOUNT)
+        (asserts! (<= max-fee-rate u2000) ERR_INVALID_AMOUNT)
+        (asserts! (<= threshold u10000) ERR_INVALID_AMOUNT)
+        (asserts! (<= base-fee-rate max-fee-rate) ERR_INVALID_AMOUNT)
+        (var-set base-fee base-fee-rate)
+        (var-set max-fee max-fee-rate)
+        (var-set utilization-threshold threshold)
+        (var-set dynamic-fee-enabled enabled)
+        (ok {
+            base-fee: base-fee-rate,
+            max-fee: max-fee-rate,
+            threshold: threshold,
+            enabled: enabled,
+        })
     )
 )
 
@@ -320,11 +384,32 @@
     (and (> amount u0) (<= amount (var-get contract-balance)))
 )
 
+(define-read-only (get-current-utilization-rate)
+    (calculate-utilization-rate)
+)
+
+(define-read-only (get-current-dynamic-fee)
+    (calculate-dynamic-fee)
+)
+
+(define-read-only (get-dynamic-fee-config)
+    {
+        base-fee: (var-get base-fee),
+        max-fee: (var-get max-fee),
+        threshold: (var-get utilization-threshold),
+        enabled: (var-get dynamic-fee-enabled),
+        total-deposits: (var-get total-deposits),
+    }
+)
+
 (define-read-only (get-contract-stats)
     {
         total-balance: (var-get contract-balance),
         current-fee: (var-get flash-loan-fee),
+        dynamic-fee: (calculate-dynamic-fee),
+        utilization-rate: (calculate-utilization-rate),
         total-fees-collected: (var-get total-fees-collected),
         total-loans-executed: (var-get total-loans-executed),
+        total-deposits: (var-get total-deposits),
     }
 )
