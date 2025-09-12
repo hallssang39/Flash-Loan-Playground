@@ -7,6 +7,8 @@
 (define-constant ERR_NO_ACTIVE_LOAN (err u105))
 (define-constant ERR_INVALID_RECIPIENT (err u106))
 (define-constant ERR_TRANSFER_FAILED (err u107))
+(define-constant ERR_CREDIT_LIMIT_EXCEEDED (err u108))
+(define-constant ERR_INSUFFICIENT_CREDIT_SCORE (err u109))
 
 (define-data-var contract-balance uint u0)
 (define-data-var flash-loan-fee uint u50)
@@ -17,6 +19,9 @@
 (define-data-var utilization-threshold uint u8000)
 (define-data-var dynamic-fee-enabled bool true)
 (define-data-var total-deposits uint u0)
+(define-data-var credit-system-enabled bool true)
+(define-data-var min-credit-score uint u300)
+(define-data-var max-credit-discount uint u2000)
 
 (define-map active-loans
     principal
@@ -45,6 +50,18 @@
         fee: uint,
         block-height: uint,
         success: bool,
+    }
+)
+
+(define-map credit-scores
+    principal
+    {
+        score: uint,
+        total-loans: uint,
+        successful-loans: uint,
+        total-volume: uint,
+        last-updated: uint,
+        credit-limit: uint,
     }
 )
 
@@ -80,8 +97,90 @@
     )
 )
 
+(define-private (get-credit-score (user principal))
+    (get score
+        (default-to {
+            score: u500,
+            total-loans: u0,
+            successful-loans: u0,
+            total-volume: u0,
+            last-updated: u0,
+            credit-limit: u100000,
+        }
+            (map-get? credit-scores user)
+        ))
+)
+
+(define-private (calculate-credit-score
+        (total-loans uint)
+        (successful-loans uint)
+        (total-volume uint)
+    )
+    (if (is-eq total-loans u0)
+        u500
+        (let (
+                (success-rate (/ (* successful-loans u10000) total-loans))
+                (volume-raw (/ total-volume u1000000))
+                (volume-bonus (if (<= volume-raw u200)
+                    volume-raw
+                    u200
+                ))
+                (frequency-raw (* total-loans u5))
+                (frequency-bonus (if (<= frequency-raw u100)
+                    frequency-raw
+                    u100
+                ))
+            )
+            (+ u300 (/ success-rate u20) volume-bonus frequency-bonus)
+        )
+    )
+)
+
+(define-private (get-credit-limit (user principal))
+    (if (var-get credit-system-enabled)
+        (let ((credit-data (default-to {
+                score: u500,
+                total-loans: u0,
+                successful-loans: u0,
+                total-volume: u0,
+                last-updated: u0,
+                credit-limit: u100000,
+            }
+                (map-get? credit-scores user)
+            )))
+            (get credit-limit credit-data)
+        )
+        (var-get contract-balance)
+    )
+)
+
+(define-private (calculate-credit-discount (user principal))
+    (if (var-get credit-system-enabled)
+        (let ((score (get-credit-score user)))
+            (if (>= score u700)
+                (let (
+                        (discount-raw (/ (* (- score u700) u5) u1))
+                        (max-discount (var-get max-credit-discount))
+                    )
+                    (if (<= discount-raw max-discount)
+                        discount-raw
+                        max-discount
+                    )
+                )
+                u0
+            )
+        )
+        u0
+    )
+)
+
 (define-private (calculate-fee (amount uint))
-    (/ (* amount (calculate-dynamic-fee)) u10000)
+    (let (
+            (base-fee-amount (* amount (calculate-dynamic-fee)))
+            (discount (calculate-credit-discount tx-sender))
+        )
+        (/ (- base-fee-amount (/ (* base-fee-amount discount) u10000)) u10000)
+    )
 )
 
 (define-private (update-user-stats
@@ -104,6 +203,53 @@
     )
 )
 
+(define-private (update-credit-score
+        (user principal)
+        (amount uint)
+        (success bool)
+    )
+    (let (
+            (current-credit (default-to {
+                score: u500,
+                total-loans: u0,
+                successful-loans: u0,
+                total-volume: u0,
+                last-updated: u0,
+                credit-limit: u100000,
+            }
+                (map-get? credit-scores user)
+            ))
+            (new-total-loans (+ (get total-loans current-credit) u1))
+            (new-successful (if success
+                (+ (get successful-loans current-credit) u1)
+                (get successful-loans current-credit)
+            ))
+            (new-volume (+ (get total-volume current-credit) amount))
+        )
+        (let (
+                (new-score (calculate-credit-score new-total-loans new-successful new-volume))
+                (limit-raw (* new-score u1000))
+                (limit-capped (if (<= limit-raw u1000000)
+                    limit-raw
+                    u1000000
+                ))
+                (new-limit (if (>= limit-capped u50000)
+                    limit-capped
+                    u50000
+                ))
+            )
+            (map-set credit-scores user {
+                score: new-score,
+                total-loans: new-total-loans,
+                successful-loans: new-successful,
+                total-volume: new-volume,
+                last-updated: stacks-block-height,
+                credit-limit: new-limit,
+            })
+        )
+    )
+)
+
 (define-private (record-loan-history
         (borrower principal)
         (amount uint)
@@ -119,6 +265,7 @@
             success: success,
         })
         (var-set total-loans-executed (+ loan-id u1))
+        (update-credit-score borrower amount success)
     )
 )
 
@@ -223,6 +370,26 @@
     )
 )
 
+(define-public (configure-credit-system
+        (enabled bool)
+        (min-score uint)
+        (max-discount uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (<= min-score u1000) ERR_INVALID_AMOUNT)
+        (asserts! (<= max-discount u5000) ERR_INVALID_AMOUNT)
+        (var-set credit-system-enabled enabled)
+        (var-set min-credit-score min-score)
+        (var-set max-credit-discount max-discount)
+        (ok {
+            enabled: enabled,
+            min-score: min-score,
+            max-discount: max-discount,
+        })
+    )
+)
+
 (define-public (request-flash-loan
         (amount uint)
         (recipient principal)
@@ -233,6 +400,13 @@
             (asserts! (not (has-active-loan tx-sender)) ERR_LOAN_ACTIVE)
             (asserts! (not (is-eq recipient (as-contract tx-sender)))
                 ERR_INVALID_RECIPIENT
+            )
+            (asserts! (<= amount (get-credit-limit tx-sender))
+                ERR_CREDIT_LIMIT_EXCEEDED
+            )
+            (asserts!
+                (>= (get-credit-score tx-sender) (var-get min-credit-score))
+                ERR_INSUFFICIENT_CREDIT_SCORE
             )
 
             (map-set active-loans tx-sender {
@@ -392,6 +566,30 @@
     (calculate-dynamic-fee)
 )
 
+(define-read-only (get-user-credit-score (user principal))
+    (get-credit-score user)
+)
+
+(define-read-only (get-user-credit-data (user principal))
+    (map-get? credit-scores user)
+)
+
+(define-read-only (get-user-credit-limit (user principal))
+    (get-credit-limit user)
+)
+
+(define-read-only (get-user-credit-discount (user principal))
+    (calculate-credit-discount user)
+)
+
+(define-read-only (get-credit-system-config)
+    {
+        enabled: (var-get credit-system-enabled),
+        min-score: (var-get min-credit-score),
+        max-discount: (var-get max-credit-discount),
+    }
+)
+
 (define-read-only (get-dynamic-fee-config)
     {
         base-fee: (var-get base-fee),
@@ -411,5 +609,7 @@
         total-fees-collected: (var-get total-fees-collected),
         total-loans-executed: (var-get total-loans-executed),
         total-deposits: (var-get total-deposits),
+        credit-system-enabled: (var-get credit-system-enabled),
+        min-credit-score: (var-get min-credit-score),
     }
 )
