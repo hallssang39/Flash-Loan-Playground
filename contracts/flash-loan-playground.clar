@@ -9,6 +9,9 @@
 (define-constant ERR_TRANSFER_FAILED (err u107))
 (define-constant ERR_CREDIT_LIMIT_EXCEEDED (err u108))
 (define-constant ERR_INSUFFICIENT_CREDIT_SCORE (err u109))
+(define-constant ERR_INVALID_REFERRER (err u110))
+(define-constant ERR_SELF_REFERRAL (err u111))
+(define-constant ERR_ALREADY_REGISTERED (err u112))
 
 (define-data-var contract-balance uint u0)
 (define-data-var flash-loan-fee uint u50)
@@ -22,6 +25,9 @@
 (define-data-var credit-system-enabled bool true)
 (define-data-var min-credit-score uint u300)
 (define-data-var max-credit-discount uint u2000)
+(define-data-var referral-system-enabled bool true)
+(define-data-var referral-commission-rate uint u1000)
+(define-data-var total-referral-rewards uint u0)
 
 (define-map active-loans
     principal
@@ -63,6 +69,22 @@
         last-updated: uint,
         credit-limit: uint,
     }
+)
+
+(define-map referral-data
+    principal
+    {
+        referrer: (optional principal),
+        referral-count: uint,
+        total-rewards-earned: uint,
+        total-fees-generated: uint,
+        registration-block: uint,
+    }
+)
+
+(define-map referrer-rewards
+    principal
+    uint
 )
 
 (define-private (calculate-utilization-rate)
@@ -171,6 +193,76 @@
             )
         )
         u0
+    )
+)
+
+(define-private (get-referrer (user principal))
+    (get referrer
+        (default-to {
+            referrer: none,
+            referral-count: u0,
+            total-rewards-earned: u0,
+            total-fees-generated: u0,
+            registration-block: u0,
+        }
+            (map-get? referral-data user)
+        ))
+)
+
+(define-private (process-referral-reward
+        (user principal)
+        (fee-amount uint)
+    )
+    (if (var-get referral-system-enabled)
+        (match (get-referrer user)
+            referrer-address (let (
+                    (commission (/ (* fee-amount (var-get referral-commission-rate)) u10000))
+                    (current-rewards (default-to u0 (map-get? referrer-rewards referrer-address)))
+                    (referrer-data-current (default-to {
+                        referrer: none,
+                        referral-count: u0,
+                        total-rewards-earned: u0,
+                        total-fees-generated: u0,
+                        registration-block: u0,
+                    }
+                        (map-get? referral-data referrer-address)
+                    ))
+                    (user-data-current (default-to {
+                        referrer: none,
+                        referral-count: u0,
+                        total-rewards-earned: u0,
+                        total-fees-generated: u0,
+                        registration-block: u0,
+                    }
+                        (map-get? referral-data user)
+                    ))
+                )
+                (map-set referrer-rewards referrer-address
+                    (+ current-rewards commission)
+                )
+                (map-set referral-data referrer-address {
+                    referrer: (get referrer referrer-data-current),
+                    referral-count: (get referral-count referrer-data-current),
+                    total-rewards-earned: (+ (get total-rewards-earned referrer-data-current)
+                        commission
+                    ),
+                    total-fees-generated: (get total-fees-generated referrer-data-current),
+                    registration-block: (get registration-block referrer-data-current),
+                })
+                (map-set referral-data user {
+                    referrer: (get referrer user-data-current),
+                    referral-count: (get referral-count user-data-current),
+                    total-rewards-earned: (get total-rewards-earned user-data-current),
+                    total-fees-generated: (+ (get total-fees-generated user-data-current) fee-amount),
+                    registration-block: (get registration-block user-data-current),
+                })
+                (var-set total-referral-rewards
+                    (+ (var-get total-referral-rewards) commission)
+                )
+            )
+            true
+        )
+        true
     )
 )
 
@@ -390,6 +482,67 @@
     )
 )
 
+(define-public (register-with-referrer (referrer-address principal))
+    (begin
+        (asserts! (is-none (map-get? referral-data tx-sender))
+            ERR_ALREADY_REGISTERED
+        )
+        (asserts! (not (is-eq tx-sender referrer-address)) ERR_SELF_REFERRAL)
+        (let ((referrer-data-current (default-to {
+                referrer: none,
+                referral-count: u0,
+                total-rewards-earned: u0,
+                total-fees-generated: u0,
+                registration-block: u0,
+            }
+                (map-get? referral-data referrer-address)
+            )))
+            (map-set referral-data tx-sender {
+                referrer: (some referrer-address),
+                referral-count: u0,
+                total-rewards-earned: u0,
+                total-fees-generated: u0,
+                registration-block: stacks-block-height,
+            })
+            (map-set referral-data referrer-address {
+                referrer: (get referrer referrer-data-current),
+                referral-count: (+ (get referral-count referrer-data-current) u1),
+                total-rewards-earned: (get total-rewards-earned referrer-data-current),
+                total-fees-generated: (get total-fees-generated referrer-data-current),
+                registration-block: (get registration-block referrer-data-current),
+            })
+            (ok true)
+        )
+    )
+)
+
+(define-public (claim-referral-rewards)
+    (let ((rewards (default-to u0 (map-get? referrer-rewards tx-sender))))
+        (begin
+            (asserts! (> rewards u0) ERR_INVALID_AMOUNT)
+            (try! (as-contract (stx-transfer? rewards tx-sender tx-sender)))
+            (map-set referrer-rewards tx-sender u0)
+            (ok rewards)
+        )
+    )
+)
+
+(define-public (configure-referral-system
+        (enabled bool)
+        (commission-rate uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (asserts! (<= commission-rate u3000) ERR_INVALID_AMOUNT)
+        (var-set referral-system-enabled enabled)
+        (var-set referral-commission-rate commission-rate)
+        (ok {
+            enabled: enabled,
+            commission-rate: commission-rate,
+        })
+    )
+)
+
 (define-public (request-flash-loan
         (amount uint)
         (recipient principal)
@@ -433,6 +586,7 @@
         )
         (begin
             (try! (stx-transfer? total-repayment tx-sender (as-contract tx-sender)))
+            (process-referral-reward tx-sender (get fee loan-data))
             (process-repayment tx-sender total-repayment)
             (ok total-repayment)
         )
@@ -582,6 +736,26 @@
     (calculate-credit-discount user)
 )
 
+(define-read-only (get-user-referral-data (user principal))
+    (map-get? referral-data user)
+)
+
+(define-read-only (get-user-pending-rewards (user principal))
+    (default-to u0 (map-get? referrer-rewards user))
+)
+
+(define-read-only (get-user-referrer (user principal))
+    (get-referrer user)
+)
+
+(define-read-only (get-referral-system-config)
+    {
+        enabled: (var-get referral-system-enabled),
+        commission-rate: (var-get referral-commission-rate),
+        total-rewards: (var-get total-referral-rewards),
+    }
+)
+
 (define-read-only (get-credit-system-config)
     {
         enabled: (var-get credit-system-enabled),
@@ -611,5 +785,7 @@
         total-deposits: (var-get total-deposits),
         credit-system-enabled: (var-get credit-system-enabled),
         min-credit-score: (var-get min-credit-score),
+        referral-system-enabled: (var-get referral-system-enabled),
+        total-referral-rewards: (var-get total-referral-rewards),
     }
 )
