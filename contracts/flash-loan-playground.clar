@@ -12,6 +12,7 @@
 (define-constant ERR_INVALID_REFERRER (err u110))
 (define-constant ERR_SELF_REFERRAL (err u111))
 (define-constant ERR_ALREADY_REGISTERED (err u112))
+(define-constant ERR_PAUSED (err u113))
 
 (define-data-var contract-balance uint u0)
 (define-data-var flash-loan-fee uint u50)
@@ -28,6 +29,7 @@
 (define-data-var referral-system-enabled bool true)
 (define-data-var referral-commission-rate uint u1000)
 (define-data-var total-referral-rewards uint u0)
+(define-data-var paused bool false)
 
 (define-map active-loans
     principal
@@ -543,12 +545,21 @@
     )
 )
 
+(define-public (set-paused (flag bool))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (var-set paused flag)
+        (ok flag)
+    )
+)
+
 (define-public (request-flash-loan
         (amount uint)
         (recipient principal)
     )
     (let ((fee (calculate-fee amount)))
         (begin
+            (asserts! (not (var-get paused)) ERR_PAUSED)
             (asserts! (validate-loan-amount amount) ERR_INVALID_AMOUNT)
             (asserts! (not (has-active-loan tx-sender)) ERR_LOAN_ACTIVE)
             (asserts! (not (is-eq recipient (as-contract tx-sender)))
@@ -596,6 +607,7 @@
 (define-public (flash-loan-arbitrage (amount uint))
     (let ((fee (calculate-fee amount)))
         (begin
+            (asserts! (not (var-get paused)) ERR_PAUSED)
             (asserts! (validate-loan-amount amount) ERR_INVALID_AMOUNT)
             (asserts! (not (has-active-loan tx-sender)) ERR_LOAN_ACTIVE)
 
@@ -619,6 +631,7 @@
 (define-public (flash-loan-liquidation (amount uint))
     (let ((fee (calculate-fee amount)))
         (begin
+            (asserts! (not (var-get paused)) ERR_PAUSED)
             (asserts! (validate-loan-amount amount) ERR_INVALID_AMOUNT)
             (asserts! (not (has-active-loan tx-sender)) ERR_LOAN_ACTIVE)
 
@@ -787,5 +800,10 @@
         min-credit-score: (var-get min-credit-score),
         referral-system-enabled: (var-get referral-system-enabled),
         total-referral-rewards: (var-get total-referral-rewards),
+        paused: (var-get paused),
     }
+)
+
+(define-read-only (is-paused)
+    (var-get paused)
 )
