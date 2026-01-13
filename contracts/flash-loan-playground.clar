@@ -14,6 +14,8 @@
 (define-constant ERR_ALREADY_REGISTERED (err u112))
 (define-constant ERR_PAUSED (err u113))
 
+ 
+
 (define-data-var contract-balance uint u0)
 (define-data-var flash-loan-fee uint u50)
 (define-data-var total-fees-collected uint u0)
@@ -30,6 +32,7 @@
 (define-data-var referral-commission-rate uint u1000)
 (define-data-var total-referral-rewards uint u0)
 (define-data-var paused bool false)
+ 
 
 (define-map active-loans
     principal
@@ -87,6 +90,11 @@
 (define-map referrer-rewards
     principal
     uint
+)
+
+(define-map recipient-whitelist
+    principal
+    bool
 )
 
 (define-private (calculate-utilization-rate)
@@ -545,6 +553,20 @@
     )
 )
 
+(define-public (configure-recipient-whitelist
+        (recipient principal)
+        (allowed bool)
+    )
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+        (if allowed
+            (map-set recipient-whitelist recipient true)
+            (map-delete recipient-whitelist recipient)
+        )
+        (ok allowed)
+    )
+)
+
 (define-public (set-paused (flag bool))
     (begin
         (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
@@ -563,6 +585,12 @@
             (asserts! (validate-loan-amount amount) ERR_INVALID_AMOUNT)
             (asserts! (not (has-active-loan tx-sender)) ERR_LOAN_ACTIVE)
             (asserts! (not (is-eq recipient (as-contract tx-sender)))
+                ERR_INVALID_RECIPIENT
+            )
+            (asserts!
+                (or (is-eq recipient tx-sender)
+                    (default-to false (map-get? recipient-whitelist recipient))
+                )
                 ERR_INVALID_RECIPIENT
             )
             (asserts! (<= amount (get-credit-limit tx-sender))
@@ -723,6 +751,10 @@
 
 (define-read-only (is-loan-available (amount uint))
     (and (> amount u0) (<= amount (var-get contract-balance)))
+)
+
+(define-read-only (is-recipient-whitelisted (recipient principal))
+    (default-to false (map-get? recipient-whitelist recipient))
 )
 
 (define-read-only (get-current-utilization-rate)
